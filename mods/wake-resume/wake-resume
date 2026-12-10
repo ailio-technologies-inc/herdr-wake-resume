@@ -1,0 +1,265 @@
+#!/bin/sh
+# wake-resume: after the Mac wakes, nudge the Herdr agents that sleep cut off.
+#
+# A Claude Code session that was working when the lid closed stops with
+# "API Error: Your computer went to sleep mid-response" and waits for you.
+# This watches for wakes and types "continue" into each agent that was working
+# when the Mac went to sleep and has since stopped on that error, or on a
+# network error. Agents that kept going, finished, or are waiting on a
+# question are left alone.
+#
+# Usage:
+#   wake-resume install       start the watcher now and at every login
+#   wake-resume uninstall     stop it and remove it
+#   wake-resume status        whether it's running, and what it last did
+#   wake-resume log           everything it has done
+#   wake-resume check         look for cut-off agents now (--dry-run: only say)
+#   wake-resume recent [N]    the last N things it did (default 20)
+#   wake-resume running       exit 0 if the watcher is running
+#   wake-resume config        print the settings file's path (makes one if missing)
+#   wake-resume watch         run the watcher in this terminal
+#   wake-resume help          this text
+#
+# Settings go in ~/.config/herdr-wake-resume/config, as sh assignments:
+#   MESSAGE="continue"        what to type into a cut-off agent
+#   NOTIFY=1                  show a macOS notification after nudging (0: don't)
+#   WAIT_IDLE=120             seconds to let an agent recover on its own first
+#   REQUIRE_INPUT=1           wait for a key or click after waking (0: don't)
+#   PATTERN='...'             extra error text to treat as cut off (grep -E)
+
+set -u
+
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+LABEL=com.ailio.herdr-wake-resume
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+CONF_DIR=${WAKE_RESUME_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-wake-resume}
+STATE=${WAKE_RESUME_STATE:-$HOME/.local/state/herdr-wake-resume}
+LOG="$STATE/log"
+
+MESSAGE="continue"
+NOTIFY=1
+WAIT_IDLE=120
+REQUIRE_INPUT=1
+PATTERN=""
+TICK=15
+GAP=45
+SETTLE=20
+DRY_RUN=${DRY_RUN:-0}
+# shellcheck disable=SC1091
+[ -f "$CONF_DIR/config" ] && . "$CONF_DIR/config"
+
+# Claude Code's own words, then common network failures from any agent.
+CUT='went to sleep mid-response|API Error: (Connection error|Request timed out|terminated|fetch failed)|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|network (error|is unreachable)'
+[ -n "$PATTERN" ] && CUT="$CUT|$PATTERN"
+
+HC=${WAKE_RESUME_HC:-$(command -v hc || echo "$HOME/.local/bin/hc")}
+
+mkdir -p "$STATE"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+say() { printf '%s\n' "$*"; log "$*"; }
+
+# address<TAB>agent<TAB>status for each live terminal that has an agent status.
+# `hc ls --json` is one line of flat objects, so each `{` starts one.
+agents() {
+  "$HC" ls --json 2>/dev/null | tr '{' '\n' | awk '
+    /^"address":/ && /"state":"live"/ {
+      a = $0; sub(/^"address":"/, "", a); sub(/".*/, "", a)
+      g = ""; if (match($0, /"agent":"[^"]*"/)) g = substr($0, RSTART + 9, RLENGTH - 10)
+      s = ""; if (match($0, /"status":"[^"]*"/)) s = substr($0, RSTART + 10, RLENGTH - 11)
+      if (s != "") printf "%s\t%s\t%s\n", a, g, s
+    }'
+}
+
+# One terminal's status state and when it last changed (ms), tab-separated.
+status_of() {
+  "$HC" get "$1" --json 2>/dev/null | awk '{
+    s = ""; if (match($0, /"status":\{[^}]*"state":"[^"]*"/)) { s = substr($0, RSTART, RLENGTH); sub(/.*"state":"/, "", s); sub(/"$/, "", s) }
+    m = ""; if (match($0, /"status_ms":[0-9]+/)) m = substr($0, RSTART + 12, RLENGTH - 12)
+    w = ""; if (match($0, /"where":"[^"]*"/)) w = substr($0, RSTART + 9, RLENGTH - 10)
+    printf "%s\t%s\t%s\n", s, m, w
+  }'
+}
+
+# Whether the agent's last words are a cut-off error: the error is on screen
+# and no assistant output (Claude's ⏺) came after it.
+cut_off() {
+  "$HC" read "$1" --lines 60 2>/dev/null | awk -v re="$CUT" '
+    $0 ~ re { hit = NR; after = 0; next }
+    hit && /^[[:space:]]*⏺/ { after = 1 }
+    END { exit !(hit && !after) }'
+}
+
+working_now() { agents | awk -F '\t' '$3 == "working" { print $1 }'; }
+
+network_up() {
+  /usr/sbin/scutil -r api.anthropic.com 2>/dev/null | grep -q '^Reachable'
+}
+
+# Seconds since the last key press, click or trackpad touch.
+input_idle() {
+  ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/ { print int($NF / 1000000000); exit }'
+}
+
+notify() {
+  [ "$NOTIFY" = 1 ] || return 0
+  /usr/bin/osascript -e "display notification \"$1\" with title \"Herdr\"" >/dev/null 2>&1 || true
+}
+
+# Nudge one agent if it was cut off. $1 terminal, $2 when sleep began (ms).
+# Waits for a working agent until $deadline.
+resume_one() {
+  t=$1 since=$2
+  while :; do
+    info=$(status_of "$t")
+    st=$(printf '%s' "$info" | cut -f1)
+    ms=$(printf '%s' "$info" | cut -f2)
+    where=$(printf '%s' "$info" | cut -f3)
+    [ "$st" = working ] || break
+    if [ "$(date +%s)" -ge "$deadline" ]; then log "$t still working, left alone ($where)"; return 1; fi
+    sleep 5
+  done
+  case $st in
+    "") log "$t is gone"; return 1 ;;
+    blocked) log "$t is waiting on a question, left alone ($where)"; return 1 ;;
+  esac
+  if [ -n "$since" ] && [ -n "$ms" ] && [ "$ms" -lt "$since" ]; then
+    log "$t stopped before the sleep, left alone ($where)"; return 1
+  fi
+  if ! cut_off "$t"; then log "$t stopped without a cut-off error, left alone ($where)"; return 1; fi
+  if [ "$DRY_RUN" = 1 ]; then say "would resume $t ($where)"; return 0; fi
+  if "$HC" send "$t" "$MESSAGE" >/dev/null 2>&1; then
+    say "resumed $t ($where)"; return 0
+  fi
+  log "$t: typing failed ($where)"; return 1
+}
+
+# Nudge the agents in $1 (a file of addresses), plus any that show Claude's
+# sleep error and stopped after $2 (ms).
+resume_all() {
+  list=$1 since=$2
+  # One shared wait for agents that are still retrying on their own.
+  deadline=$(( $(date +%s) + WAIT_IDLE ))
+  extra=$(agents | awk -F '\t' '$3 != "working" { print $1 }' | while read -r t; do
+    "$HC" read "$t" --lines 60 2>/dev/null | grep -q 'went to sleep mid-response' && echo "$t"
+  done)
+  n=0
+  for t in $( { cat "$list" 2>/dev/null; printf '%s\n' "$extra"; } | sort -u); do
+    [ -n "$t" ] || continue
+    resume_one "$t" "$since" && n=$((n + 1))
+  done
+  if [ "$n" -gt 0 ] && [ "$DRY_RUN" != 1 ]; then
+    if [ "$n" = 1 ]; then notify "Resumed 1 agent after sleep"; else notify "Resumed $n agents after sleep"; fi
+  fi
+  return 0
+}
+
+watch() {
+  log "watching (tick ${TICK}s)"
+  prev=$(date +%s) pending=0 slept=0 woke=0
+  working_now > "$STATE/working" 2>/dev/null
+  while :; do
+    sleep "$TICK"
+    now=$(date +%s)
+    if [ $((now - prev)) -gt "$GAP" ]; then
+      if [ "$pending" = 0 ]; then
+        cp "$STATE/working" "$STATE/pending" 2>/dev/null || : > "$STATE/pending"
+        slept=$prev pending=1
+        log "woke after $((now - prev))s asleep; $(grep -c . "$STATE/pending") agents were working"
+      fi
+      woke=$now
+    elif [ "$pending" = 1 ]; then
+      if [ $((now - woke)) -ge "$SETTLE" ] && network_up; then
+        idle=$(input_idle)
+        if [ "$REQUIRE_INPUT" != 1 ] || [ "${idle:-0}" -le $((now - woke + TICK)) ]; then
+          resume_all "$STATE/pending" "$((slept * 1000))"
+          rm -f "$STATE/pending"; pending=0
+          working_now > "$STATE/working" 2>/dev/null
+          now=$(date +%s)
+        fi
+      fi
+    else
+      working_now > "$STATE/working.new" 2>/dev/null && mv "$STATE/working.new" "$STATE/working"
+    fi
+    prev=$now
+  done
+}
+
+install() {
+  mkdir -p "$(dirname "$PLIST")"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>$SELF</string>
+		<string>watch</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>WAKE_RESUME_HC</key>
+		<string>$HC</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardErrorPath</key>
+	<string>$STATE/errors</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" && say "installed; watching for wakes"
+}
+
+uninstall() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  rm -f "$PLIST"
+  say "uninstalled"
+  echo "Settings stay in $CONF_DIR and the log in $STATE."
+}
+
+status() {
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    echo "running (LaunchAgent $LABEL)"
+  else
+    echo "not running; \`wake-resume install\` starts it"
+  fi
+  echo "message: $MESSAGE"
+  [ -f "$STATE/pending" ] && echo "waiting to resume: $(tr '\n' ' ' < "$STATE/pending")"
+  if [ -f "$LOG" ]; then echo; tail -n 8 "$LOG"; fi
+}
+
+# Sourced for tests: functions only.
+[ "${WAKE_RESUME_LIB:-0}" = 1 ] && return 0
+
+case ${1:-help} in
+  install) install ;;
+  uninstall) uninstall ;;
+  status) status ;;
+  log) cat "$LOG" 2>/dev/null ;;
+  recent) tail -n "${2:-20}" "$LOG" 2>/dev/null ;;
+  running) launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 ;;
+  config)
+    # Print the settings file, writing a commented one first if there is none.
+    mkdir -p "$CONF_DIR"
+    [ -f "$CONF_DIR/config" ] || awk '
+      /^# Settings go in/ { on = 1; print "# wake-resume settings, as sh assignments. Uncomment to change."; next }
+      on && /^#   / { sub(/^#   /, ""); sub(/  +/, "\t# "); print "# " $0; next }
+      on { exit }' "$0" > "$CONF_DIR/config"
+    echo "$CONF_DIR/config" ;;
+  check)
+    [ "${2:-}" = --dry-run ] && DRY_RUN=1
+    WAIT_IDLE=0 resume_all /dev/null "" ;;
+  watch) watch ;;
+  help|-h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0" ;;
+  *) echo "wake-resume: unknown command $1 (try help)" >&2; exit 2 ;;
+esac

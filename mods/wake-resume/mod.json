@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "title": "Wake resume",
+  "overlay": {
+    "kind": "dialog",
+    "width": 540,
+    "height": 400
+  },
+  "palette": [
+    {
+      "title": "Wake resume…",
+      "command": "mod.open",
+      "args": {
+        "name": "wake-resume"
+      },
+      "words": "sleep wake resume continue agent claude laptop lid"
+    }
+  ]
+}
