@@ -1,7 +1,8 @@
 #!/bin/sh
 # wake-resume: after the Mac wakes, nudge the Herdr agents that sleep cut off.
 #
-# A Claude Code session that was working when the lid closed stops with
+# Works with the Herdr app and with herdr in the terminal (every running
+# session). A Claude Code session that was working when the lid closed stops with
 # "API Error: Your computer went to sleep mid-response" and waits for you.
 # This watches for wakes and types "continue" into each agent that was working
 # when the Mac went to sleep and has since stopped on that error, or on a
@@ -53,38 +54,93 @@ CUT='went to sleep mid-response|API Error: (Connection error|Request timed out|t
 [ -n "$PATTERN" ] && CUT="$CUT|$PATTERN"
 
 HC=${WAKE_RESUME_HC:-$(command -v hc || echo "$HOME/.local/bin/hc")}
+HERDR=${WAKE_RESUME_HERDR:-$(command -v herdr || echo "$HOME/.local/bin/herdr")}
 
 mkdir -p "$STATE"
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 say() { printf '%s\n' "$*"; log "$*"; }
 
-# address<TAB>agent<TAB>status for each live terminal that has an agent status.
-# `hc ls --json` is one line of flat objects, so each `{` starts one.
+# Agents come from two places. The Herdr app's terminals live in herdr-core
+# and are named like t4t. The herdr terminal app runs one server per session,
+# and its agents are named here as h:<session>:<pane>, such as h:default:w1:p1.
+
+# Field N of a flat JSON object read on stdin, for simple string values.
+jget() { awk -v k="\"$1\":\"" '{ i = index($0, k); if (!i) exit; v = substr($0, i + length(k)); sub(/".*/, "", v); print v; exit }'; }
+
+tui_sessions() {
+  [ -x "$HERDR" ] || return 0
+  "$HERDR" session list 2>/dev/null | awk 'NR > 1 && $2 == "running" { print $1 }'
+}
+
+# id<TAB>agent<TAB>status for each agent that has a status.
+# `hc ls --json` and `herdr agent list` are one line of flat objects, so each
+# `{` starts one.
 agents() {
-  "$HC" ls --json 2>/dev/null | tr '{' '\n' | awk '
+  [ -x "$HC" ] && "$HC" ls --json 2>/dev/null | tr '{' '\n' | awk '
     /^"address":/ && /"state":"live"/ {
       a = $0; sub(/^"address":"/, "", a); sub(/".*/, "", a)
       g = ""; if (match($0, /"agent":"[^"]*"/)) g = substr($0, RSTART + 9, RLENGTH - 10)
       s = ""; if (match($0, /"status":"[^"]*"/)) s = substr($0, RSTART + 10, RLENGTH - 11)
       if (s != "") printf "%s\t%s\t%s\n", a, g, s
     }'
+  for ses in $(tui_sessions); do
+    "$HERDR" --session "$ses" agent list 2>/dev/null | tr '{' '\n' | awk -v ses="$ses" '
+      /"pane_id":/ && /"agent_status":/ {
+        p = $0; sub(/.*"pane_id":"/, "", p); sub(/".*/, "", p)
+        g = $0; sub(/.*"agent":"/, "", g); sub(/".*/, "", g)
+        s = $0; sub(/.*"agent_status":"/, "", s); sub(/".*/, "", s)
+        printf "h:%s:%s\t%s\t%s\n", ses, p, g, s
+      }'
+  done
+  return 0
 }
 
-# One terminal's status state and when it last changed (ms), tab-separated.
+tui_session() { printf '%s' "$1" | cut -d: -f2; }
+tui_pane() { printf '%s' "$1" | cut -d: -f3-; }
+
+# One agent's status, when it last changed (ms, app only) and where it is,
+# tab-separated. A status of "" means the agent is gone.
 status_of() {
-  "$HC" get "$1" --json 2>/dev/null | awk '{
-    s = ""; if (match($0, /"status":\{[^}]*"state":"[^"]*"/)) { s = substr($0, RSTART, RLENGTH); sub(/.*"state":"/, "", s); sub(/"$/, "", s) }
-    m = ""; if (match($0, /"status_ms":[0-9]+/)) m = substr($0, RSTART + 12, RLENGTH - 12)
-    w = ""; if (match($0, /"where":"[^"]*"/)) w = substr($0, RSTART + 9, RLENGTH - 10)
-    printf "%s\t%s\t%s\n", s, m, w
-  }'
+  case $1 in
+    h:*)
+      ses=$(tui_session "$1") pane=$(tui_pane "$1")
+      got=$("$HERDR" --session "$ses" agent get "$pane" 2>/dev/null)
+      st=$(printf '%s' "$got" | jget agent_status)
+      ws=$(printf '%s' "$got" | jget workspace_id)
+      tab=$(printf '%s' "$got" | jget tab_id)
+      label=$([ -n "$ws" ] && "$HERDR" --session "$ses" workspace get "$ws" 2>/dev/null | jget label)
+      printf '%s\t\t%s / %s\n' "$st" "${label:-$ws}" "${tab##*:t}" ;;
+    *)
+      "$HC" get "$1" --json 2>/dev/null | awk '{
+        s = ""; if (match($0, /"status":\{[^}]*"state":"[^"]*"/)) { s = substr($0, RSTART, RLENGTH); sub(/.*"state":"/, "", s); sub(/"$/, "", s) }
+        m = ""; if (match($0, /"status_ms":[0-9]+/)) m = substr($0, RSTART + 12, RLENGTH - 12)
+        w = ""; if (match($0, /"where":"[^"]*"/)) w = substr($0, RSTART + 9, RLENGTH - 10)
+        printf "%s\t%s\t%s\n", s, m, w
+      }' ;;
+  esac
+}
+
+# The agent's screen and recent history.
+screen_of() {
+  case $1 in
+    h:*) "$HERDR" --session "$(tui_session "$1")" agent read "$(tui_pane "$1")" --source recent-unwrapped --lines 60 2>/dev/null ;;
+    *) "$HC" read "$1" --lines 60 2>/dev/null ;;
+  esac
+}
+
+# Type the message and press Enter. Both refuse an agent stuck on a question.
+type_into() {
+  case $1 in
+    h:*) "$HERDR" --session "$(tui_session "$1")" agent prompt "$(tui_pane "$1")" "$MESSAGE" >/dev/null 2>&1 ;;
+    *) "$HC" send "$1" "$MESSAGE" >/dev/null 2>&1 ;;
+  esac
 }
 
 # Whether the agent's last words are a cut-off error: the error is on screen
 # and no assistant output (Claude's ⏺) came after it.
 cut_off() {
-  "$HC" read "$1" --lines 60 2>/dev/null | awk -v re="$CUT" '
+  screen_of "$1" | awk -v re="$CUT" '
     $0 ~ re { hit = NR; after = 0; next }
     hit && /^[[:space:]]*⏺/ { after = 1 }
     END { exit !(hit && !after) }'
@@ -115,7 +171,8 @@ resume_one() {
     st=$(printf '%s' "$info" | cut -f1)
     ms=$(printf '%s' "$info" | cut -f2)
     where=$(printf '%s' "$info" | cut -f3)
-    [ "$st" = working ] || break
+    # The terminal app says "unknown" while it can't tell; give it the same time.
+    case $st in working|unknown) ;; *) break ;; esac
     if [ "$(date +%s)" -ge "$deadline" ]; then log "$t still working, left alone ($where)"; return 1; fi
     sleep 5
   done
@@ -128,20 +185,21 @@ resume_one() {
   fi
   if ! cut_off "$t"; then log "$t stopped without a cut-off error, left alone ($where)"; return 1; fi
   if [ "$DRY_RUN" = 1 ]; then say "would resume $t ($where)"; return 0; fi
-  if "$HC" send "$t" "$MESSAGE" >/dev/null 2>&1; then
+  if type_into "$t"; then
     say "resumed $t ($where)"; return 0
   fi
   log "$t: typing failed ($where)"; return 1
 }
 
-# Nudge the agents in $1 (a file of addresses), plus any that show Claude's
-# sleep error and stopped after $2 (ms).
+# Nudge the agents in $1 (a file of ids), plus any app terminal that shows
+# Claude's sleep error and stopped after $2 (ms). The terminal app doesn't say
+# when an agent stopped, so there only the list counts.
 resume_all() {
   list=$1 since=$2
   # One shared wait for agents that are still retrying on their own.
   deadline=$(( $(date +%s) + WAIT_IDLE ))
-  extra=$(agents | awk -F '\t' '$3 != "working" { print $1 }' | while read -r t; do
-    "$HC" read "$t" --lines 60 2>/dev/null | grep -q 'went to sleep mid-response' && echo "$t"
+  extra=$(agents | awk -F '\t' '$3 != "working" && $1 !~ /^h:/ { print $1 }' | while read -r t; do
+    screen_of "$t" | grep -q 'went to sleep mid-response' && echo "$t"
   done)
   n=0
   for t in $( { cat "$list" 2>/dev/null; printf '%s\n' "$extra"; } | sort -u); do
@@ -204,6 +262,8 @@ install() {
 	<dict>
 		<key>WAKE_RESUME_HC</key>
 		<string>$HC</string>
+		<key>WAKE_RESUME_HERDR</key>
+		<string>$HERDR</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

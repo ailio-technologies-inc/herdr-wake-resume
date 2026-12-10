@@ -1,0 +1,32 @@
+id = "ailio.wake-resume"
+name = "Wake resume"
+version = "0.2.0"
+min_herdr_version = "0.9.0"
+description = "After your Mac wakes, type \"continue\" into the agents that sleep cut off"
+platforms = ["macos"]
+
+[[panes]]
+id = "panel"
+title = "Wake resume"
+placement = "popup"
+width = 74
+height = 17
+command = ["sh", "tui/panel.sh"]
+
+[[actions]]
+id = "open"
+title = "Wake resume: status"
+contexts = ["workspace"]
+command = ["sh", "tui/open.sh"]
+
+[[actions]]
+id = "check"
+title = "Wake resume: check now"
+contexts = ["workspace"]
+command = ["sh", "mods/wake-resume/wake-resume", "check"]
+
+[[actions]]
+id = "install"
+title = "Wake resume: turn on"
+contexts = ["workspace"]
+command = ["sh", "mods/wake-resume/wake-resume", "install"]
